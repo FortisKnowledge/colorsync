@@ -534,6 +534,7 @@
         <div class="field hidden" id="hostOfferField">
           <label>② このQRコードを子機のカメラで読み取ってもらってください</label>
           <div class="qr-display" id="hostOfferQrContainer"></div>
+          <p class="sync-hint" id="hostOfferQrProgress"></p>
           <p class="sync-hint">※読み取りにくい場合は、この画面の明るさを上げてください。</p>
         </div>
         <div class="field hidden" id="hostScanAnswerField">
@@ -556,6 +557,7 @@
         <div class="field hidden" id="clientAnswerField">
           <label>② このQRコードを親機のカメラで読み取ってもらってください</label>
           <div class="qr-display" id="clientAnswerQrContainer"></div>
+          <p class="sync-hint" id="clientAnswerQrProgress"></p>
           <p class="sync-hint">※読み取りにくい場合は、この画面の明るさを上げてください。</p>
         </div>
       </div>
@@ -11553,6 +11555,7 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
   const startHostConnectionBtn = document.getElementById("startHostConnectionBtn");
   const hostOfferField = document.getElementById("hostOfferField");
   const hostOfferQrContainer = document.getElementById("hostOfferQrContainer");
+  const hostOfferQrProgress = document.getElementById("hostOfferQrProgress");
   const hostScanAnswerField = document.getElementById("hostScanAnswerField");
   const scanAnswerBtn = document.getElementById("scanAnswerBtn");
   const hostStatusDot = document.getElementById("hostStatusDot");
@@ -11561,6 +11564,7 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
   const scanOfferBtn = document.getElementById("scanOfferBtn");
   const clientAnswerField = document.getElementById("clientAnswerField");
   const clientAnswerQrContainer = document.getElementById("clientAnswerQrContainer");
+  const clientAnswerQrProgress = document.getElementById("clientAnswerQrProgress");
   const clientStatusDot = document.getElementById("clientStatusDot");
   const clientStatusText = document.getElementById("clientStatusText");
   const clientSyncError = document.getElementById("clientSyncError");
@@ -11879,11 +11883,13 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
   });
   closeSettingsBtn.addEventListener("click", function(e){
     e.stopPropagation();
+    stopActiveQrDisplay();
     settingsPanel.classList.add("hidden");
     applyModeToMainScreen();
   });
   saveBtn.addEventListener("click", function(e){
     e.stopPropagation();
+    stopActiveQrDisplay();
     saveSettings();
     showToast("設定を保存しました");
     settingsPanel.classList.add("hidden");
@@ -12228,8 +12234,66 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
     });
   }
 
-  /* ---- QRコードスキャナー（jsQR を使用。カメラ起動〜検出〜後片付けを行う汎用関数） ----
-     戻り値: Promise<string>（検出したQRコードの中身）
+  /* ============================================================
+     ★改良：分割QRコード方式（アニメーションQR）
+     ------------------------------------------------------------
+     使用しているQR生成ライブラリは常に「8bitバイトモード」でエンコードするため、
+     データが長いほどQRのバージョン（＝モジュールの細かさ）が上がってしまう。
+     スマホの小さい画面同士では、この「細かいQR」が読み取れない主原因になる。
+     そこで、1枚あたりのデータ量を小さく固定した複数枚のQRコードに分割し、
+     一定間隔で自動的に切り替え表示する（バーコードの連続読み取りと同じ考え方）。
+     読み取り側はカメラを構えたまま待つだけで、必要な枚数を自動的に集めて
+     元のデータに復元する。
+     ・QRコード自体の内容（各チャンクの中身）は今まで通りOffer/Answer文字列を
+       gzip圧縮＋base64化したものであり、SyncManager本体・WebRTC処理は無関係。
+  ============================================================ */
+  const QR_CHUNK_SIZE = 50;     // 1枚あたりの文字数（小さいほどQRが単純になる）
+  const QR_CYCLE_MS = 700;      // 自動切り替えの間隔
+
+  function splitIntoQrChunks(payload){
+    const total = Math.max(1, Math.ceil(payload.length / QR_CHUNK_SIZE));
+    const chunks = [];
+    for(let i = 0; i < total; i++){
+      const part = payload.slice(i * QR_CHUNK_SIZE, (i + 1) * QR_CHUNK_SIZE);
+      // 形式: "Q<index>/<total>:<チャンク本体>"
+      chunks.push("Q" + (i + 1) + "/" + total + ":" + part);
+    }
+    return chunks;
+  }
+
+  // 表示側：分割QRを自動で切り替え表示するコントローラーを返す（stop()で停止）
+  function startMultiPartQrDisplay(containerEl, progressEl, payload){
+    const chunks = splitIntoQrChunks(payload);
+    let i = 0;
+    function renderCurrent(){
+      renderQrCode(containerEl, chunks[i]);
+      if(progressEl){
+        progressEl.textContent = chunks.length > 1
+          ? "QRコード " + (i + 1) + " / " + chunks.length + "（自動で切り替わります）"
+          : "";
+      }
+      i = (i + 1) % chunks.length;
+    }
+    renderCurrent();
+    const timerId = (chunks.length > 1) ? setInterval(renderCurrent, QR_CYCLE_MS) : null;
+    return {
+      stop: function(){
+        if(timerId !== null){ clearInterval(timerId); }
+      }
+    };
+  }
+
+  // 現在表示中の分割QRコントローラー（新しく開始する時・画面を閉じる時に停止する）
+  let activeQrDisplayController = null;
+  function stopActiveQrDisplay(){
+    if(activeQrDisplayController){
+      activeQrDisplayController.stop();
+      activeQrDisplayController = null;
+    }
+  }
+
+  /* ---- QRコードスキャナー（jsQR を使用。カメラ起動〜分割QRの収集〜後片付けを行う汎用関数） ----
+     戻り値: Promise<string>（すべてのチャンクを結合して復元した元の文字列）
      将来「音反応モード」等でも同じ関数をそのまま呼び出せる想定 */
   function scanQrCode(title){
     return new Promise(function(resolve, reject){
@@ -12238,12 +12302,14 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
         return;
       }
       qrScannerTitle.textContent = title || "QRコードを読み取ってください";
-      qrScannerMessage.textContent = "";
+      qrScannerMessage.textContent = "カメラをQRコードに向けてください";
       qrScannerOverlay.classList.remove("hidden");
 
       let stream = null;
       let rafId = null;
       let finished = false;
+      const collected = {};   // index -> チャンク本体
+      let expectedTotal = null;
 
       function cleanup(){
         if(rafId !== null){ cancelAnimationFrame(rafId); rafId = null; }
@@ -12259,6 +12325,40 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
         cleanup();
         reject(new Error("CANCELLED"));
       };
+
+      // 検出したQRの中身を1枚分として取り込む。全枚数そろったら結合して返す
+      function handleDetectedCode(dataText){
+        const m = /^Q(\d+)\/(\d+):([\s\S]*)$/.exec(dataText);
+        if(!m){
+          return; // このアプリのQR形式ではない → 無視して読み取りを継続
+        }
+        const index = parseInt(m[1], 10);
+        const total = parseInt(m[2], 10);
+        const part = m[3];
+        if(expectedTotal === null){ expectedTotal = total; }
+        if(total !== expectedTotal){
+          // 別のセッションのQRが混ざった可能性があるため、新しい方を正として集め直す
+          for(const key in collected){ delete collected[key]; }
+          expectedTotal = total;
+        }
+        collected[index] = part;
+
+        const collectedCount = Object.keys(collected).length;
+        qrScannerMessage.textContent = expectedTotal > 1
+          ? "読み取り中… " + collectedCount + " / " + expectedTotal
+          : "読み取り中…";
+
+        if(collectedCount >= expectedTotal){
+          let joined = "";
+          for(let i = 1; i <= expectedTotal; i++){
+            if(typeof collected[i] !== "string"){ return; } // 念のため欠けがないか確認
+            joined += collected[i];
+          }
+          finished = true;
+          cleanup();
+          resolve(joined);
+        }
+      }
 
       navigator.mediaDevices.getUserMedia({
         video: {
@@ -12306,10 +12406,8 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
                 code = jsQR(imageData.data, imageData.width, imageData.height, { inversionAttempts: "attemptBoth" });
               }catch(e){ code = null; }
               if(code && code.data){
-                finished = true;
-                cleanup();
-                resolve(code.data);
-                return;
+                handleDetectedCode(code.data);
+                if(finished) return;
               }
             }
             rafId = requestAnimationFrame(tick);
@@ -12339,10 +12437,11 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
     setSyncDot(hostStatusDot, "waiting");
     hostOfferField.classList.add("hidden");
     hostScanAnswerField.classList.add("hidden");
+    stopActiveQrDisplay();
     try{
       const offerJsonString = await SyncManager.createHostOffer(); // 既存の同期処理は未変更
       const qrPayload = await encodeForQr(offerJsonString);
-      renderQrCode(hostOfferQrContainer, qrPayload);
+      activeQrDisplayController = startMultiPartQrDisplay(hostOfferQrContainer, hostOfferQrProgress, qrPayload);
       hostOfferField.classList.remove("hidden");
       hostScanAnswerField.classList.remove("hidden");
       hostStatusText.textContent = "接続待機中…（このQRコードを子機で読み取ってください）";
@@ -12397,7 +12496,8 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
       try{
         const answerJsonString = await SyncManager.createClientAnswer(offerJsonString); // 既存の同期処理は未変更
         const qrPayload = await encodeForQr(answerJsonString);
-        renderQrCode(clientAnswerQrContainer, qrPayload);
+        stopActiveQrDisplay();
+        activeQrDisplayController = startMultiPartQrDisplay(clientAnswerQrContainer, clientAnswerQrProgress, qrPayload);
         clientAnswerField.classList.remove("hidden");
         clientStatusText.textContent = "接続待機中…（このQRコードを親機で読み取ってもらってください）";
       }catch(e){
@@ -12431,6 +12531,7 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
       }
     }
     if(status === "connected"){
+      stopActiveQrDisplay();
       showToast("同期接続が完了しました");
     }
   });
