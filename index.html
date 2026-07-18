@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, viewport-fit=cover">
 <title>色反応トレーニング</title>
 <style>
   :root{
@@ -346,6 +346,10 @@
     color:#ff9500; font-size:0.95rem; font-weight:600; text-align:center;
     min-height:1.4em;
   }
+  #qrScannerHint{
+    color:#bbbbbb; font-size:0.82rem; text-align:center; line-height:1.5;
+    max-width:320px;
+  }
 
   #toast{
     position:fixed; left:50%; bottom:40px; transform:translateX(-50%) translateY(20px);
@@ -530,6 +534,7 @@
         <div class="field hidden" id="hostOfferField">
           <label>② このQRコードを子機のカメラで読み取ってもらってください</label>
           <div class="qr-display" id="hostOfferQrContainer"></div>
+          <p class="sync-hint">※読み取りにくい場合は、この画面の明るさを上げてください。</p>
         </div>
         <div class="field hidden" id="hostScanAnswerField">
           <button id="scanAnswerBtn" class="action-btn save-btn" type="button">③ 子機のAnswer QRを読み取る</button>
@@ -551,6 +556,7 @@
         <div class="field hidden" id="clientAnswerField">
           <label>② このQRコードを親機のカメラで読み取ってもらってください</label>
           <div class="qr-display" id="clientAnswerQrContainer"></div>
+          <p class="sync-hint">※読み取りにくい場合は、この画面の明るさを上げてください。</p>
         </div>
       </div>
     </div>
@@ -568,6 +574,7 @@
       <video id="qrScannerVideo" playsinline autoplay muted></video>
       <div id="qrScannerFrame"></div>
     </div>
+    <div id="qrScannerHint">QRコード全体が枠に入るように、少し離して構えてください。<br>相手の画面の明るさを上げると読み取りやすくなります。</div>
     <div id="qrScannerMessage"></div>
     <button id="qrScannerCancelBtn" class="action-btn reset-btn" type="button">キャンセル</button>
   </div>
@@ -12150,11 +12157,35 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
     return bytes;
   }
 
+  /* ---- QRコードの複雑さ（読み取りにくさ）を下げるためのSDP軽量化 ----
+     同一LAN内でのP2P接続では、TCP候補は使わずUDP候補だけで接続できるため、
+     QRに載せるデータからTCP候補行を取り除いてサイズを減らす。
+     SyncManager本体やRTCPeerConnectionの処理は変更しない（QR化する直前の
+     文字列だけを軽量化する）。 */
+  function slimSdpForQr(jsonString){
+    try{
+      const obj = JSON.parse(jsonString);
+      if(obj && typeof obj.sdp === "string"){
+        obj.sdp = obj.sdp
+          .split("\r\n")
+          .filter(function(line){
+            // 同一LAN内の接続にはUDP候補で十分なため、TCP候補は除外してデータ量を削減
+            return !/^a=candidate:.* tcp /i.test(line);
+          })
+          .join("\r\n");
+      }
+      return JSON.stringify(obj);
+    }catch(e){
+      return jsonString; // 解析できない場合は元の文字列のまま
+    }
+  }
+
   async function encodeForQr(text){
+    const slimmed = slimSdpForQr(text);
     // "1" = gzip圧縮あり, "0" = 無圧縮（CompressionStream非対応ブラウザ向けフォールバック）
     if(window.CompressionStream){
       try{
-        const inputBytes = new TextEncoder().encode(text);
+        const inputBytes = new TextEncoder().encode(slimmed);
         const cs = new CompressionStream("gzip");
         const writer = cs.writable.getWriter();
         writer.write(inputBytes);
@@ -12163,7 +12194,7 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
         return "1" + bytesToBase64(new Uint8Array(buffer));
       }catch(e){ /* 失敗時は無圧縮にフォールバック */ }
     }
-    return "0" + bytesToBase64(new TextEncoder().encode(text));
+    return "0" + bytesToBase64(new TextEncoder().encode(slimmed));
   }
 
   async function decodeFromQr(payload){
@@ -12182,14 +12213,17 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
     return new TextDecoder().decode(bytes);
   }
 
-  /* ---- QRコード表示（qrcode.js を使用。既存の同期ロジックには一切触れない） ---- */
+  /* ---- QRコード表示（qrcode.js を使用。既存の同期ロジックには一切触れない） ----
+     モジュール（黒い格子）を大きく・粗く見せて読み取りやすくするため、
+     画面幅に応じてできるだけ大きく表示する */
   function renderQrCode(containerEl, text){
     containerEl.innerHTML = "";
+    const qrSize = Math.max(220, Math.min(Math.floor(window.innerWidth * 0.8), 340));
     // eslint-disable-next-line no-new
     new QRCode(containerEl, {
       text: text,
-      width: 220,
-      height: 220,
+      width: qrSize,
+      height: qrSize,
       correctLevel: QRCode.CorrectLevel.L
     });
   }
@@ -12226,12 +12260,30 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
         reject(new Error("CANCELLED"));
       };
 
-      navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" } }, audio: false })
+      navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { ideal: "environment" },
+          width: { ideal: 1920 },
+          height: { ideal: 1080 }
+        },
+        audio: false
+      })
         .then(function(mediaStream){
           if(finished){ mediaStream.getTracks().forEach(function(t){ t.stop(); }); return; }
           stream = mediaStream;
           qrScannerVideo.srcObject = stream;
           qrScannerVideo.play().catch(function(){});
+
+          // 対応端末では連続オートフォーカスを試みる（非対応でもエラーにはしない）
+          const track = stream.getVideoTracks()[0];
+          if(track && track.getCapabilities){
+            try{
+              const caps = track.getCapabilities();
+              if(caps.focusMode && caps.focusMode.indexOf("continuous") !== -1){
+                track.applyConstraints({ advanced: [{ focusMode: "continuous" }] }).catch(function(){});
+              }
+            }catch(e){ /* 対応していない端末では無視 */ }
+          }
 
           const ctx = qrScanCanvas.getContext("2d", { willReadFrequently: true });
 
@@ -12250,7 +12302,8 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
               }
               let code = null;
               try{
-                code = jsQR(imageData.data, imageData.width, imageData.height, { inversionAttempts: "dontInvert" });
+                // 画面同士の読み取りは反転パターンが起きやすいため両方試す
+                code = jsQR(imageData.data, imageData.width, imageData.height, { inversionAttempts: "attemptBoth" });
               }catch(e){ code = null; }
               if(code && code.data){
                 finished = true;
