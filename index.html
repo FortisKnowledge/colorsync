@@ -12247,8 +12247,8 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
      ・QRコード自体の内容（各チャンクの中身）は今まで通りOffer/Answer文字列を
        gzip圧縮＋base64化したものであり、SyncManager本体・WebRTC処理は無関係。
   ============================================================ */
-  const QR_CHUNK_SIZE = 50;     // 1枚あたりの文字数（小さいほどQRが単純になる）
-  const QR_CYCLE_MS = 700;      // 自動切り替えの間隔
+  const QR_CHUNK_SIZE = 80;     // 1枚あたりの文字数（枚数を減らして待ち時間を短縮）
+  const QR_CYCLE_MS = 400;      // 自動切り替えの間隔（短くして「戻ってくるまでの待ち」を減らす）
 
   function splitIntoQrChunks(payload){
     const total = Math.max(1, Math.ceil(payload.length / QR_CHUNK_SIZE));
@@ -12285,6 +12285,7 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
 
   // 現在表示中の分割QRコントローラー（新しく開始する時・画面を閉じる時に停止する）
   let activeQrDisplayController = null;
+  let hostOfferQrPayload = null; // Answer読み取り中に一時停止したOffer表示を再開するために保持
   function stopActiveQrDisplay(){
     if(activeQrDisplayController){
       activeQrDisplayController.stop();
@@ -12344,9 +12345,22 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
         collected[index] = part;
 
         const collectedCount = Object.keys(collected).length;
-        qrScannerMessage.textContent = expectedTotal > 1
-          ? "読み取り中… " + collectedCount + " / " + expectedTotal
-          : "読み取り中…";
+        if(expectedTotal > 1){
+          if(collectedCount < expectedTotal){
+            const missing = [];
+            for(let i = 1; i <= expectedTotal; i++){
+              if(typeof collected[i] !== "string"){ missing.push(i); }
+            }
+            const missingText = missing.length <= 6
+              ? "（残り " + missing.length + " 枚: " + missing.join(", ") + "）"
+              : "（残り " + missing.length + " 枚）";
+            qrScannerMessage.textContent = "読み取り中… " + collectedCount + " / " + expectedTotal + " " + missingText;
+          }else{
+            qrScannerMessage.textContent = "読み取り完了！接続処理中…";
+          }
+        }else{
+          qrScannerMessage.textContent = "読み取り中…";
+        }
 
         if(collectedCount >= expectedTotal){
           let joined = "";
@@ -12440,8 +12454,8 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
     stopActiveQrDisplay();
     try{
       const offerJsonString = await SyncManager.createHostOffer(); // 既存の同期処理は未変更
-      const qrPayload = await encodeForQr(offerJsonString);
-      activeQrDisplayController = startMultiPartQrDisplay(hostOfferQrContainer, hostOfferQrProgress, qrPayload);
+      hostOfferQrPayload = await encodeForQr(offerJsonString);
+      activeQrDisplayController = startMultiPartQrDisplay(hostOfferQrContainer, hostOfferQrProgress, hostOfferQrPayload);
       hostOfferField.classList.remove("hidden");
       hostScanAnswerField.classList.remove("hidden");
       hostStatusText.textContent = "接続待機中…（このQRコードを子機で読み取ってください）";
@@ -12455,6 +12469,9 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
   // ③ 子機のAnswer QRをカメラで読み取り、接続を完了させる（既存ロジックのまま適用）
   scanAnswerBtn.addEventListener("click", async function(){
     clearSyncError(hostSyncError);
+    // ★重要：Offer QRの自動切替表示（重いQR再生成処理）を止めてからカメラを起動する。
+    // 表示と読み取りを同時に動かすとメインスレッドが競合し、カメラ側の認識がほぼ働かなくなるため。
+    stopActiveQrDisplay();
     try{
       const scannedPayload = await scanQrCode("子機のAnswer QRコードを読み取ってください");
       let answerJsonString;
@@ -12462,6 +12479,9 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
         answerJsonString = await decodeFromQr(scannedPayload);
       }catch(e){
         showSyncError(hostSyncError, "QRコードの読み取りに失敗しました。もう一度お試しください。");
+        if(hostOfferQrPayload){
+          activeQrDisplayController = startMultiPartQrDisplay(hostOfferQrContainer, hostOfferQrProgress, hostOfferQrPayload);
+        }
         return;
       }
       hostStatusText.textContent = "接続処理中…";
@@ -12473,8 +12493,17 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
         showSyncError(hostSyncError, "接続に失敗しました。最初からやり直してください。");
       }
     }catch(err){
-      if(err && err.message === "CANCELLED") return; // キャンセル時はエラー表示しない
+      if(err && err.message === "CANCELLED"){
+        // キャンセル時はOffer QRの表示を再開する（子機がまだ読み取れていない可能性があるため）
+        if(hostOfferQrPayload){
+          activeQrDisplayController = startMultiPartQrDisplay(hostOfferQrContainer, hostOfferQrProgress, hostOfferQrPayload);
+        }
+        return;
+      }
       showSyncError(hostSyncError, (err && err.message) || "QRコードの読み取りに失敗しました。");
+      if(hostOfferQrPayload){
+        activeQrDisplayController = startMultiPartQrDisplay(hostOfferQrContainer, hostOfferQrProgress, hostOfferQrPayload);
+      }
     }
   });
 
@@ -12482,6 +12511,7 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
   // ① 親機のOffer QRをカメラで読み取り → Answerを生成（既存ロジックのまま） → QRコードとして表示
   scanOfferBtn.addEventListener("click", async function(){
     clearSyncError(clientSyncError);
+    stopActiveQrDisplay(); // 念のため：表示中のQRがあれば止めてからカメラを起動する
     try{
       const scannedPayload = await scanQrCode("親機のOffer QRコードを読み取ってください");
       let offerJsonString;
