@@ -467,6 +467,18 @@
         <input type="range" id="colorBlackDurationRange" min="0" max="2.0" step="0.1" value="0">
       </div>
     </div>
+
+    <div class="section">
+      <h2>サイクル設定</h2>
+      <div class="toggle-row">
+        <div><div class="tr-label">試行回数で自動終了</div><div class="tr-desc">OFFの場合は手動で停止するまで継続</div></div>
+        <label class="switch"><input type="checkbox" id="colorAutoStopToggle"><span class="track"></span><span class="thumb"></span></label>
+      </div>
+      <div class="field" id="colorTotalTrialsField">
+        <label for="colorTotalTrialsInput">総試行回数</label>
+        <input type="number" id="colorTotalTrialsInput" min="1" step="1" style="width:100px;">
+      </div>
+    </div>
   </div>
 
   <!-- ============ モードB：聴覚反応 設定 ============ -->
@@ -516,6 +528,18 @@
           <span>〜 最大</span><input type="number" id="soundPostMax" min="0" step="0.5">
           <span>秒</span>
         </div>
+      </div>
+    </div>
+
+    <div class="section">
+      <h2>サイクル設定</h2>
+      <div class="toggle-row">
+        <div><div class="tr-label">試行回数で自動終了</div><div class="tr-desc">OFFの場合は手動で停止するまで継続</div></div>
+        <label class="switch"><input type="checkbox" id="soundAutoStopToggle"><span class="track"></span><span class="thumb"></span></label>
+      </div>
+      <div class="field" id="soundTotalTrialsField">
+        <label for="soundTotalTrialsInput">総試行回数</label>
+        <input type="number" id="soundTotalTrialsInput" min="1" step="1" style="width:100px;">
       </div>
     </div>
   </div>
@@ -727,7 +751,9 @@
       fixedInterval: 1.0,
       randomMin: 0.5,
       randomMax: 2.0,
-      blackDuration: 0.0
+      blackDuration: 0.0,
+      totalTrials: 20,
+      autoStop: true
     },
 
     sound: {
@@ -736,7 +762,9 @@
       useTone: true,
       noRepeat: true,
       prepMin: 1, prepMax: 5,
-      postMin: 3, postMax: 8
+      postMin: 3, postMax: 8,
+      totalTrials: 20,
+      autoStop: true
     },
 
     combo: {
@@ -1153,7 +1181,7 @@
   /* ============================================================
      モードA：色反応エンジン（color.html を移植。★視覚刺激エンジンを汎用化）
   ============================================================ */
-  const colorState = { lastStimulus:null, autoRunning:false, autoTimer:null, manualActive:false };
+  const colorState = { lastStimulus:null, autoRunning:false, autoTimer:null, manualActive:false, trialCount:0 };
 
   function colorShow(hex){ stageArea.style.backgroundColor = hex; }
   function colorShowBlack(){
@@ -1192,6 +1220,7 @@
   }
   function startColorAuto(){
     if(colorState.autoRunning) return;
+    colorState.trialCount = 0;
     colorState.autoRunning = true;
     updateColorAutoButtons();
     colorRunAutoStep();
@@ -1204,6 +1233,11 @@
   function colorRunAutoStep(){
     if(!colorState.autoRunning) return;
     const cfg = settings.color;
+    if(cfg.autoStop && colorState.trialCount >= cfg.totalTrials){
+      stopColorAuto();
+      showHome();
+      return;
+    }
     const blackMs = cfg.blackDuration * 1000;
     if(blackMs > 0){
       colorShowBlack();
@@ -1221,6 +1255,7 @@
     const cfg = settings.color;
     const stim = pickVisualStimulus(cfg, colorState.lastStimulus);
     colorState.lastStimulus = stim;
+    colorState.trialCount++;
     renderVisualStimulus(stim);
     const dur = colorGetDisplayDurationMs(cfg);
     colorState.autoTimer = setTimeout(function(){
@@ -1273,10 +1308,13 @@
 
   async function soundTrainingLoop(myGen){
     while(soundState.running && myGen === soundState.genToken){
+      const cfg = settings.sound;
+      const total = soundState.counts.right + soundState.counts.left + soundState.counts.catch + soundState.counts.jump;
+      if(cfg.autoStop && total >= cfg.totalTrials) break;
+
       await playPrepSound();
       if(!soundState.running || myGen !== soundState.genToken) break;
 
-      const cfg = settings.sound;
       await sleep(randomWaitMs(cfg.prepMin, cfg.prepMax));
       if(!soundState.running || myGen !== soundState.genToken) break;
 
@@ -1295,6 +1333,9 @@
       soundUpdateCount();
 
       await sleep(randomWaitMs(cfg.postMin, cfg.postMax));
+    }
+    if(soundState.running && myGen === soundState.genToken){
+      stopSound();
     }
   }
 
@@ -1806,6 +1847,9 @@
   const colorRandomMaxValue = el("colorRandomMaxValue");
   const colorBlackDurationRange = el("colorBlackDurationRange");
   const colorBlackDurationValue = el("colorBlackDurationValue");
+  const colorAutoStopToggle = el("colorAutoStopToggle");
+  const colorTotalTrialsField = el("colorTotalTrialsField");
+  const colorTotalTrialsInput = el("colorTotalTrialsInput");
 
   colorCountSelect.onchange = function(){
     settings.color.colorCount = parseInt(colorCountSelect.value, 10);
@@ -1834,6 +1878,15 @@
   setupRange(colorRandomMinRange, colorRandomMinValue, function(v){ settings.color.randomMin = v; saveSettings(); }, 1);
   setupRange(colorRandomMaxRange, colorRandomMaxValue, function(v){ settings.color.randomMax = v; saveSettings(); }, 1);
   setupRange(colorBlackDurationRange, colorBlackDurationValue, function(v){ settings.color.blackDuration = v; saveSettings(); }, 1);
+  colorAutoStopToggle.onchange = function(){
+    settings.color.autoStop = colorAutoStopToggle.checked;
+    colorTotalTrialsField.style.display = settings.color.autoStop ? "" : "none";
+    saveSettings();
+  };
+  colorTotalTrialsInput.onchange = function(){
+    settings.color.totalTrials = Math.max(1, parseInt(colorTotalTrialsInput.value, 10) || 1);
+    saveSettings();
+  };
 
   /* ============================================================
      設定UI：モードB（聴覚反応）
@@ -1846,6 +1899,9 @@
   const soundPrepMax = el("soundPrepMax");
   const soundPostMin = el("soundPostMin");
   const soundPostMax = el("soundPostMax");
+  const soundAutoStopToggle = el("soundAutoStopToggle");
+  const soundTotalTrialsField = el("soundTotalTrialsField");
+  const soundTotalTrialsInput = el("soundTotalTrialsInput");
 
   WORD_KEYS.forEach(function(k){
     soundWordEls[k].onchange = function(){ settings.sound.words[k] = soundWordEls[k].checked; saveSettings(); };
@@ -1862,6 +1918,15 @@
       saveSettings();
     };
   });
+  soundAutoStopToggle.onchange = function(){
+    settings.sound.autoStop = soundAutoStopToggle.checked;
+    soundTotalTrialsField.style.display = settings.sound.autoStop ? "" : "none";
+    saveSettings();
+  };
+  soundTotalTrialsInput.onchange = function(){
+    settings.sound.totalTrials = Math.max(1, parseInt(soundTotalTrialsInput.value, 10) || 1);
+    saveSettings();
+  };
 
   /* ============================================================
      設定UI：モードC（複合反応）
@@ -1988,6 +2053,9 @@
     colorRandomMinRange.value = settings.color.randomMin; colorRandomMinValue.textContent = settings.color.randomMin.toFixed(1);
     colorRandomMaxRange.value = settings.color.randomMax; colorRandomMaxValue.textContent = settings.color.randomMax.toFixed(1);
     colorBlackDurationRange.value = settings.color.blackDuration; colorBlackDurationValue.textContent = settings.color.blackDuration.toFixed(1);
+    colorAutoStopToggle.checked = settings.color.autoStop;
+    colorTotalTrialsField.style.display = settings.color.autoStop ? "" : "none";
+    colorTotalTrialsInput.value = settings.color.totalTrials;
 
     // ---- モードB ----
     WORD_KEYS.forEach(function(k){ soundWordEls[k].checked = settings.sound.words[k]; });
@@ -1996,6 +2064,9 @@
     soundNoRepeat.checked = settings.sound.noRepeat;
     soundPrepMin.value = settings.sound.prepMin; soundPrepMax.value = settings.sound.prepMax;
     soundPostMin.value = settings.sound.postMin; soundPostMax.value = settings.sound.postMax;
+    soundAutoStopToggle.checked = settings.sound.autoStop;
+    soundTotalTrialsField.style.display = settings.sound.autoStop ? "" : "none";
+    soundTotalTrialsInput.value = settings.sound.totalTrials;
 
     // ---- モードC ----
     WORD_KEYS.forEach(function(k){ comboWordEls[k].checked = settings.combo.words[k]; });
